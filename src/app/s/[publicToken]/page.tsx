@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useMemo } from "react";
-import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import {
   CheckCircle2,
   AlertCircle,
@@ -41,6 +41,33 @@ interface Question {
   choices: Choice[];
 }
 
+const DRAFT_RESPONSE_STORAGE_PREFIX = "surveyDraftResponse:";
+
+function readStoredResponseId(publicToken: string): string | null {
+  try {
+    const value = sessionStorage.getItem(`${DRAFT_RESPONSE_STORAGE_PREFIX}${publicToken}`);
+    return value && value.trim() ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredResponseId(publicToken: string, responseId: string) {
+  try {
+    sessionStorage.setItem(`${DRAFT_RESPONSE_STORAGE_PREFIX}${publicToken}`, responseId);
+  } catch {
+    // This page can still use the in-memory id. A reload cannot resume.
+  }
+}
+
+function clearStoredResponseId(publicToken: string) {
+  try {
+    sessionStorage.removeItem(`${DRAFT_RESPONSE_STORAGE_PREFIX}${publicToken}`);
+  } catch {
+    // ignore
+  }
+}
+
 interface PublicSurvey {
   publicToken: string;
   version: number;
@@ -54,9 +81,7 @@ interface PublicSurvey {
 export default function PublicSurveyPage() {
   const params = useParams();
   const router = useRouter();
-  const searchParams = useSearchParams();
   const publicToken = params.publicToken as string;
-  const initialResponseId = searchParams.get("responseId");
 
   const [survey, setSurvey] = useState<PublicSurvey | null>(null);
   const [loading, setLoading] = useState(true);
@@ -68,9 +93,7 @@ export default function PublicSurveyPage() {
   const [submitting, setSubmitting] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [draftSavedMessage, setDraftSavedMessage] = useState<string | null>(null);
-  const [currentResponseId, setCurrentResponseId] = useState<string | undefined>(
-    initialResponseId || undefined
-  );
+  const [currentResponseId, setCurrentResponseId] = useState<string | undefined>(undefined);
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -85,9 +108,14 @@ export default function PublicSurveyPage() {
         const data = await res.json();
         setSurvey(data.survey);
 
-        if (initialResponseId) {
+        // responseId is only a locator in sessionStorage. A URL id is not authorization.
+        const storedResponseId = readStoredResponseId(publicToken);
+        if (storedResponseId) {
+          setCurrentResponseId(storedResponseId);
           try {
-            const draftRes = await fetch(`/api/public/surveys/${publicToken}/draft/${initialResponseId}`);
+            const draftRes = await fetch(`/api/public/surveys/${publicToken}/draft/${storedResponseId}`, {
+              credentials: "same-origin",
+            });
             if (draftRes.ok) {
               const draftData = await draftRes.json();
               const initialAnswers: Record<string, any> = {};
@@ -102,9 +130,13 @@ export default function PublicSurveyPage() {
 
               setAnswers(initialAnswers);
               setOtherTexts(initialOtherTexts);
+            } else {
+              clearStoredResponseId(publicToken);
+              setCurrentResponseId(undefined);
             }
-          } catch (e) {
-            console.error("載入草稿失敗:", e);
+          } catch {
+            clearStoredResponseId(publicToken);
+            setCurrentResponseId(undefined);
           }
         }
       } catch (err: any) {
@@ -117,7 +149,7 @@ export default function PublicSurveyPage() {
     if (publicToken) {
       loadPublicSurvey();
     }
-  }, [publicToken, initialResponseId]);
+  }, [publicToken]);
 
   const visibleQuestions = useMemo(() => {
     if (!survey) return [];
@@ -206,6 +238,7 @@ export default function PublicSurveyPage() {
     try {
       const res = await fetch(`/api/public/surveys/${publicToken}/draft`, {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           responseId: currentResponseId,
@@ -217,6 +250,7 @@ export default function PublicSurveyPage() {
       if (!res.ok) throw new Error(data.error || "儲存草稿失敗");
 
       setCurrentResponseId(data.responseId);
+      if (typeof data.responseId === "string") writeStoredResponseId(publicToken, data.responseId);
       setDraftSavedMessage("草稿已成功儲存！");
       setTimeout(() => setDraftSavedMessage(null), 3000);
     } catch (err: any) {
@@ -259,6 +293,7 @@ export default function PublicSurveyPage() {
     try {
       const res = await fetch(`/api/public/surveys/${publicToken}/submit`, {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           responseId: currentResponseId,
@@ -278,6 +313,7 @@ export default function PublicSurveyPage() {
         throw new Error(data.error || "問卷提交失敗");
       }
 
+      clearStoredResponseId(publicToken);
       alert("問卷填答完成，感謝您的參與！");
       router.push(`/s/${publicToken}/success`);
     } catch (err: any) {

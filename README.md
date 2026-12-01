@@ -245,6 +245,8 @@ npm run test:e2e
 
 合併這個變更後，正式建置若套用 `20261110120000_hash_session_tokens`，會**刪除全部 session**。既有登入失效，使用者必須重新登入。
 
+`20261201143000_add_response_draft_capability_hash` 只新增可為 NULL 的 `responses.draft_capability_hash`，不回填、不產生 token、不改既有答案。沒有這個雜湊的舊公開草稿不能再從公開連結續答；會員草稿仍走會員 API。細節見 `docs/decisions/public-draft-capability.md`。分支 `cursor/public-draft-capability-8aff` 的 `ignoreCommand` 會略過該分支的 Vercel 建置，避免 Preview 在欄位尚未存在時連到與正式環境共用的資料庫。`main` 與其他分支仍會建置。
+
 `schema.prisma` 只有 `url = env("DATABASE_URL")`，沒有 `directUrl`。Prisma 本身不會讀 `DIRECT_URL`。腳本在 migrate 那一步若發現環境裡已經有 `DIRECT_URL`、`DATABASE_URL_UNPOOLED` 或 `POSTGRES_URL_NON_POOLING`，會用那個非連線池網址跑 migration，`next build` 仍用原來的 `DATABASE_URL`。三個都沒有時，migration 用 `DATABASE_URL`。Neon 的 pooler 網址無法取得 Prisma 的 advisory lock，那種失敗一樣會讓建置失敗。
 
 若正式庫是用 `prisma db push` 建的、沒有 migration 歷史，第一次 `migrate deploy` 會 P3005。先用**非 pooler** 的網址執行 `npx prisma migrate status`。確認 `sessions` 仍有 `token` 欄（還沒跑本次 migration）、`responses.created_by_id` 已存在、且沒有 `_prisma_migrations` 之後，把已經在庫裡的 migration 標成已套用，**不要**標本次的 session migration：

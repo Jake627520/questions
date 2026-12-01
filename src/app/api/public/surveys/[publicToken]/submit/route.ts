@@ -16,6 +16,13 @@ import {
 import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 
 import { claimInProgressResponse, ResponseNotEditableError } from "@/lib/response-claim";
+import {
+  classifyDraftAccess,
+  clearDraftCapabilityCookie,
+  draftNotFoundResponse,
+  DraftContinuationDeniedError,
+  readDraftCapabilityCookie,
+} from "@/lib/draft-capability";
 
 export async function POST(
   req: NextRequest,
@@ -37,7 +44,17 @@ export async function POST(
     if (limited) return limited;
 
     const body = await req.json();
-    const { responseId, answers } = body;
+    const { answers } = body;
+    if (
+      body.responseId !== undefined &&
+      body.responseId !== null &&
+      body.responseId !== "" &&
+      typeof body.responseId !== "string"
+    ) {
+      return draftNotFoundResponse();
+    }
+    const responseId =
+      typeof body.responseId === "string" && body.responseId.length > 0 ? body.responseId : undefined;
 
     // 解析 Header 或 Body 中的 Idempotency-Key
     const rawIdempotencyKey =
@@ -171,6 +188,21 @@ export async function POST(
       );
     }
 
+    // responseId only locates a row. Continuing it requires its capability cookie,
+    // and the row must be an anonymous draft. An unauthorized id must not affect quota.
+    const presentedCapability = readDraftCapabilityCookie(req, publicToken);
+    if (responseId) {
+      const existingDraft = await db.response.findUnique({ where: { id: responseId } });
+      const access = classifyDraftAccess(existingDraft, survey.id, presentedCapability);
+      if (access === "deny") return draftNotFoundResponse();
+      if (access === "finalized") {
+        return NextResponse.json(
+          { error: "RESPONSE_NOT_EDITABLE", message: "此作答已提交或已排除，不可再提交" },
+          { status: 409 }
+        );
+      }
+    }
+
     // 格式化 questions 物件給 survey-engine 運算
     const engineQuestions = survey.questions.map((q) => ({
       id: q.id,
@@ -250,12 +282,23 @@ export async function POST(
         );
       }
 
+      let continuableResponseId: string | undefined;
+      if (responseId) {
+        const existingDraft = await tx.response.findUnique({ where: { id: responseId } });
+        const access = classifyDraftAccess(existingDraft, survey.id, presentedCapability);
+        if (access === "deny") throw new DraftContinuationDeniedError();
+        if (access === "finalized") {
+          throw new ResponseNotEditableError("此作答已提交或已排除，不可再提交");
+        }
+        continuableResponseId = responseId;
+      }
+
       // 事務內計算累計有效作答數（包含 COMPLETED 與 EXCLUDED，排除不回收配額）
       const acceptedCount = await tx.response.count({
         where: {
           surveyId: survey.id,
           status: { in: [ResponseStatus.COMPLETED, ResponseStatus.EXCLUDED] },
-          ...(responseId ? { NOT: { id: responseId } } : {}),
+          ...(continuableResponseId ? { NOT: { id: continuableResponseId } } : {}),
         },
       });
 
@@ -273,13 +316,15 @@ export async function POST(
 
       let response;
 
-      if (responseId) {
+      if (continuableResponseId) {
         const existingDraft = await tx.response.findUnique({
-          where: { id: responseId },
+          where: { id: continuableResponseId },
         });
-
-        if (!existingDraft || existingDraft.surveyId !== survey.id) {
-          throw new Error("無效的作答草稿記錄 (Cross-survey Draft ID Invalid)");
+        const access = classifyDraftAccess(existingDraft, survey.id, presentedCapability);
+        if (access !== "continue" || !existingDraft) {
+          throw access === "finalized"
+            ? new ResponseNotEditableError("此作答已提交或已排除，不可再提交")
+            : new DraftContinuationDeniedError();
         }
 
         // 只有未完成的草稿可以提交；已提交或已被排除的作答不可被覆寫或自行恢復。
@@ -287,7 +332,7 @@ export async function POST(
         // public 之間，member submit 不拿該鎖，所以要靠列鎖＋狀態條件擋並發（count≠1 → 409）
         await claimInProgressResponse(
           tx,
-          { id: responseId, surveyId: survey.id },
+          { id: continuableResponseId, surveyId: survey.id },
           {
             status: ResponseStatus.COMPLETED,
             idempotencyKey: idempotencyKey || undefined,
@@ -304,7 +349,7 @@ export async function POST(
           },
           "此作答已提交或已排除，不可再提交"
         );
-        response = await tx.response.findUniqueOrThrow({ where: { id: responseId } });
+        response = await tx.response.findUniqueOrThrow({ where: { id: continuableResponseId } });
         // 清理舊答案再重新寫入
         await tx.answer.deleteMany({ where: { responseId: response.id } });
       } else {
@@ -385,7 +430,7 @@ export async function POST(
       return response;
     });
 
-    return NextResponse.json(
+    const res = NextResponse.json(
       {
         success: true,
         message: "問卷提交成功",
@@ -397,6 +442,8 @@ export async function POST(
         headers: { "Idempotent-Replayed": "false" },
       }
     );
+    if (responseId) clearDraftCapabilityCookie(res, publicToken);
+    return res;
   } catch (error: any) {
     // 捕獲高並行同 (surveyId, idempotencyKey) 並行競爭之 Unique Constraint
     if (
@@ -440,6 +487,10 @@ export async function POST(
           }
         );
       }
+    }
+
+    if (error instanceof DraftContinuationDeniedError) {
+      return draftNotFoundResponse();
     }
 
     if (error instanceof ResponseNotEditableError) {

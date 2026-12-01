@@ -411,39 +411,69 @@ describe("Security audit 2026-11 regression", () => {
 
   // [Medium] 公開 submit/draft 不檢查作答狀態
   describe("public submit/draft only accept IN_PROGRESS responses", () => {
-    it("public submit cannot resurrect an EXCLUDED response (409)", async () => {
+    it("public submit cannot resurrect an EXCLUDED response without a capability (404)", async () => {
       const res = await publicSubmitPOST(
         jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/submit`, "POST", { responseId: excluded.id, answers: [] }),
         { params: Promise.resolve({ publicToken: survey.publicToken }) }
       );
-      expect(res.status).toBe(409);
+      expect(res.status).toBe(404);
       const after = await db.response.findUnique({ where: { id: excluded.id } });
       expect(after?.status).toBe(ResponseStatus.EXCLUDED);
       expect(after?.excludedReason).toBe("灌票");
     });
 
-    it("public draft cannot reopen and clear a COMPLETED response (409)", async () => {
+    it("public draft cannot reopen and clear a COMPLETED response without a capability (404)", async () => {
       const res = await publicDraftPOST(
         jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/draft`, "POST", { responseId: completed.id, answers: [] }),
         { params: Promise.resolve({ publicToken: survey.publicToken }) }
       );
-      expect(res.status).toBe(409);
+      expect(res.status).toBe(404);
       expect(await statusOf(completed.id)).toBe(ResponseStatus.COMPLETED);
       expect(await answerCount(completed.id)).toBe(1);
     });
 
-    it("public draft and submit still work for an IN_PROGRESS response", async () => {
-      const draftRes = await publicDraftPOST(
+    it("a capability-less IN_PROGRESS row is not publicly continuable, but a newly issued draft is", async () => {
+      const denied = await publicDraftPOST(
         jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/draft`, "POST", { responseId: inProgress.id, answers: [] }),
+        { params: Promise.resolve({ publicToken: survey.publicToken }) }
+      );
+      expect(denied.status).toBe(404);
+      expect(await statusOf(inProgress.id)).toBe(ResponseStatus.IN_PROGRESS);
+      expect(await answerCount(inProgress.id)).toBe(1);
+
+      const created = await publicDraftPOST(
+        jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/draft`, "POST", { answers: [] }),
+        { params: Promise.resolve({ publicToken: survey.publicToken }) }
+      );
+      expect(created.status).toBe(200);
+      const createdBody = await created.json();
+      const pair = created.headers
+        .getSetCookie()
+        .find((cookie) => cookie.includes(`Path=/api/public/surveys/${survey.publicToken}`))!
+        .split(";")[0];
+      const draftRes = await publicDraftPOST(
+        jsonReq(
+          `http://localhost/api/public/surveys/${survey.publicToken}/draft`,
+          "POST",
+          { responseId: createdBody.responseId, answers: [] },
+          undefined,
+          { Cookie: pair }
+        ),
         { params: Promise.resolve({ publicToken: survey.publicToken }) }
       );
       expect(draftRes.status).toBe(200);
       const submitRes = await publicSubmitPOST(
-        jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/submit`, "POST", { responseId: inProgress.id, answers: [] }),
+        jsonReq(
+          `http://localhost/api/public/surveys/${survey.publicToken}/submit`,
+          "POST",
+          { responseId: createdBody.responseId, answers: [] },
+          undefined,
+          { Cookie: pair }
+        ),
         { params: Promise.resolve({ publicToken: survey.publicToken }) }
       );
       expect(submitRes.status).toBe(200);
-      expect(await statusOf(inProgress.id)).toBe(ResponseStatus.COMPLETED);
+      expect(await statusOf(createdBody.responseId)).toBe(ResponseStatus.COMPLETED);
     });
   });
 
@@ -518,14 +548,36 @@ describe("Security audit 2026-11 regression", () => {
         { params: Promise.resolve({ id: survey.id }) }
       );
 
-    const publicCall = (kind: "draft" | "submit", responseId: string, value: string) =>
+    const publicCall = (kind: "draft" | "submit", responseId: string, value: string, cookie: string) =>
       (kind === "draft" ? publicDraftPOST : publicSubmitPOST)(
-        jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/${kind}`, "POST", {
-          responseId,
-          answers: [{ questionCode: "Q1", rawValue: value }],
+        jsonReq(
+          `http://localhost/api/public/surveys/${survey.publicToken}/${kind}`,
+          "POST",
+          {
+            responseId,
+            answers: [{ questionCode: "Q1", rawValue: value }],
+          },
+          undefined,
+          { Cookie: cookie }
+        ),
+        { params: Promise.resolve({ publicToken: survey.publicToken }) }
+      );
+
+    const anonymousDraft = async () => {
+      const res = await publicDraftPOST(
+        jsonReq(`http://localhost/api/public/surveys/${survey.publicToken}/draft`, "POST", {
+          answers: [{ questionCode: "Q1", rawValue: "原始答案" }],
         }),
         { params: Promise.resolve({ publicToken: survey.publicToken }) }
       );
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      const pair = res.headers
+        .getSetCookie()
+        .find((cookie) => cookie.includes(`Path=/api/public/surveys/${survey.publicToken}`))!
+        .split(";")[0];
+      return { id: body.responseId as string, cookie: pair };
+    };
 
     // 已提交的作答只能留下提交那一次的答案，不能被並發的草稿清空或混入
     const expectCompletedKeepsSubmitAnswers = async (responseId: string) => {
@@ -535,43 +587,64 @@ describe("Security audit 2026-11 regression", () => {
       }
     };
 
-    it("public submit + member submit on the same draft — exactly one succeeds, the other gets 409", async () => {
+    it("public submit cannot claim a member-owned draft while the member submits", async () => {
+      for (let i = 0; i < ROUNDS; i++) {
+        const draft = await freshDraft();
+        const [publicRes, memberRes] = await Promise.all([
+          publicCall("submit", draft.id, "公開覆寫", "sdc_not_a_capability=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+          memberCall("submit", draft.id, "提交"),
+        ]);
+        expect(publicRes.status).toBe(404);
+        expect(memberRes.status).toBe(200);
+        expect(await statusOf(draft.id)).toBe(ResponseStatus.COMPLETED);
+        await expectCompletedKeepsSubmitAnswers(draft.id);
+      }
+    });
+
+    it("member: two concurrent submits — exactly one succeeds, the other gets 409", async () => {
       for (let i = 0; i < ROUNDS; i++) {
         const draft = await freshDraft();
         const results = await Promise.all([
-          publicCall("submit", draft.id, "提交"),
+          memberCall("submit", draft.id, "提交"),
           memberCall("submit", draft.id, "提交"),
         ]);
         expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
       }
     });
 
-    for (const [label, call] of [
-      ["member", memberCall],
-      ["public", publicCall],
-    ] as const) {
-      it(`${label}: two concurrent submits — exactly one succeeds, the other gets 409`, async () => {
-        for (let i = 0; i < ROUNDS; i++) {
-          const draft = await freshDraft();
-          const results = await Promise.all([
-            call("submit", draft.id, "提交"),
-            call("submit", draft.id, "提交"),
-          ]);
-          expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-        }
-      });
+    it("member: concurrent submit + draft never leaves a COMPLETED response with draft answers", async () => {
+      for (let i = 0; i < ROUNDS; i++) {
+        const draft = await freshDraft();
+        const results = await Promise.all([
+          memberCall("submit", draft.id, "提交"),
+          memberCall("draft", draft.id, "草稿"),
+        ]);
+        for (const r of results) expect([200, 409]).toContain(r.status);
+        await expectCompletedKeepsSubmitAnswers(draft.id);
+      }
+    });
 
-      it(`${label}: concurrent submit + draft never leaves a COMPLETED response with draft answers`, async () => {
-        for (let i = 0; i < ROUNDS; i++) {
-          const draft = await freshDraft();
-          const results = await Promise.all([
-            call("submit", draft.id, "提交"),
-            call("draft", draft.id, "草稿"),
-          ]);
-          for (const r of results) expect([200, 409]).toContain(r.status);
-          await expectCompletedKeepsSubmitAnswers(draft.id);
-        }
-      });
-    }
+    it("public: two concurrent submits — exactly one succeeds, the other gets 409", async () => {
+      for (let i = 0; i < ROUNDS; i++) {
+        const draft = await anonymousDraft();
+        const results = await Promise.all([
+          publicCall("submit", draft.id, "提交", draft.cookie),
+          publicCall("submit", draft.id, "提交", draft.cookie),
+        ]);
+        expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+      }
+    });
+
+    it("public: concurrent submit + draft never leaves a COMPLETED response with draft answers", async () => {
+      for (let i = 0; i < ROUNDS; i++) {
+        const draft = await anonymousDraft();
+        const results = await Promise.all([
+          publicCall("submit", draft.id, "提交", draft.cookie),
+          publicCall("draft", draft.id, "草稿", draft.cookie),
+        ]);
+        for (const r of results) expect([200, 409]).toContain(r.status);
+        await expectCompletedKeepsSubmitAnswers(draft.id);
+      }
+    });
   });
 });
