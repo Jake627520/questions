@@ -224,10 +224,16 @@ describe("Phase M7-D: Public Survey Boundary & Public Token 測試", () => {
       expect(resDraft.status).toBe(200);
       const draftData = await resDraft.json();
       const draftId = draftData.responseId;
+      const capability = resDraft.headers
+        .getSetCookie()
+        .find((cookie) => cookie.includes(`Path=/api/public/surveys/${publishedSurvey.publicToken}`))
+        ?.split(";")[0];
+      expect(capability).toBeTruthy();
 
-      // 2. 重新讀取草稿
+      // 2. 重新讀取草稿。只靠 responseId 不行，必須帶回建立時的能力 cookie。
       const reqGetDraft = new NextRequest(
-        `http://localhost:3000/api/public/surveys/${publishedSurvey.publicToken}/draft/${draftId}`
+        `http://localhost:3000/api/public/surveys/${publishedSurvey.publicToken}/draft/${draftId}`,
+        { headers: { Cookie: capability! } }
       );
       const resGetDraft = await publicSurveyDraftGET(reqGetDraft, {
         params: Promise.resolve({ publicToken: publishedSurvey.publicToken, responseId: draftId }),

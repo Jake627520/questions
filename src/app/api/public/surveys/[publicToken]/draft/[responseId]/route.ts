@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { ResponseStatus, SurveyStatus } from "@prisma/client";
+import { SurveyStatus } from "@prisma/client";
+import { classifyDraftAccess, draftNotFoundResponse, readDraftCapabilityCookie } from "@/lib/draft-capability";
 
 export const dynamic = "force-dynamic";
 
 /**
- * 讀取公開問卷暫存草稿作答內容 (Public Survey Draft Retrieval)
+ * Read a public draft. publicToken scopes the survey and responseId locates the row.
+ * Continuation requires that row's HttpOnly capability cookie.
  */
 export async function GET(
   req: NextRequest,
@@ -36,12 +38,15 @@ export async function GET(
       },
     });
 
-    if (!response || response.surveyId !== survey.id) {
-      return NextResponse.json({ error: "找不到該草稿記錄" }, { status: 404 });
+    const access = classifyDraftAccess(
+      response,
+      survey.id,
+      readDraftCapabilityCookie(req, publicToken)
+    );
+    if (access === "deny" || !response) {
+      return draftNotFoundResponse();
     }
-
-    // 僅允許讀取尚未提交之草稿 (IN_PROGRESS)
-    if (response.status !== ResponseStatus.IN_PROGRESS) {
+    if (access === "finalized") {
       return NextResponse.json(
         { error: "該作答已正式提交，無法作為草稿讀取" },
         { status: 400 }

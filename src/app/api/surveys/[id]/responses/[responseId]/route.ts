@@ -25,8 +25,8 @@ export async function GET(
       return NextResponse.json({ error: "找不到該作答記錄" }, { status: 404 });
     }
 
-    // 任何狀態的作答都是管理端資料，一律驗證登入與組織成員資格；
-    // 匿名填答者讀自己的草稿走 /api/public/surveys/[publicToken]/draft/[responseId]。
+    // 任何狀態的作答都是管理端資料，一律驗證登入與組織成員資格。
+    // 匿名填答者續讀自己的草稿走公開草稿 API，而且必須持有該列的 HttpOnly 能力 cookie。
     const auth = await getCurrentUser(req);
     if (!auth) {
       return unauthorizedResponse();

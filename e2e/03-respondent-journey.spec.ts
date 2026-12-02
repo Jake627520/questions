@@ -25,6 +25,11 @@ test.describe("E2E-03: Respondent Public Journey (Fill -> Save Draft -> Resume -
     // 驗證草稿儲存提示
     await expect(page.locator("body")).toContainText("草稿已成功儲存！");
 
+    // Reload resumes from sessionStorage plus the HttpOnly cookie, not the URL.
+    await page.reload();
+    await expect(page).toHaveURL(new RegExp(`/s/${publicToken}$`));
+    await expect(page.getByPlaceholder("請輸入您的回答...")).toHaveValue("這是一段透過 E2E 驗證的草稿回饋");
+
     // 5. 填寫第二題必填 (Q2 單選題選項: 願意推薦)
     await page.locator('text="願意推薦"').click();
 
