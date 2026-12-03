@@ -9,6 +9,11 @@
  * Local `npm run build`, CI, and Docker leave VERCEL_ENV unset, so they do
  * not migrate. Opt in with VERCEL_ENV=production.
  *
+ * Production migrate raises Prisma's 5 second PostgreSQL connect_timeout.
+ * The Vercel build region is not the Neon region, and that default has
+ * failed with P1001 while the database was already active. P1001 and P1002
+ * are retried a few times. Other migrate errors fail on the first attempt.
+ *
  * A failed migrate deploy exits non-zero. There is no `db push` fallback and
  * no `--accept-data-loss`. Vercel then keeps the previous deployment.
  */
@@ -49,6 +54,118 @@ export function resolveMigrateDatabaseUrl(env = process.env) {
   }
   const url = env.DATABASE_URL;
   return { source: "DATABASE_URL", url: typeof url === "string" ? url : "" };
+}
+
+/** Prisma's PostgreSQL connector default, in seconds. */
+export const PRISMA_DEFAULT_CONNECT_TIMEOUT_SECONDS = 5;
+
+/**
+ * Seconds production migrate waits for a new connection.
+ * Longer than Prisma's default: builds have failed at that default with P1001.
+ */
+export const MIGRATE_CONNECT_TIMEOUT_SECONDS = 30;
+
+/** Total attempts: the first try plus two retries. */
+export const MIGRATE_MAX_ATTEMPTS = 3;
+
+/** Pause between unreachable-database retries. */
+export const MIGRATE_RETRY_BACKOFF_MS = 2000;
+
+const CONNECT_TIMEOUT_PARAM = /[?&]connect_timeout=([^&]*)/;
+
+/**
+ * @param {string} raw
+ * @returns {number | null}
+ */
+function parseConnectTimeoutSeconds(raw) {
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+/**
+ * Prisma reads `connect_timeout` (seconds) from the connection URL.
+ * `0` means no timeout. A value already at least as long as `seconds` is kept.
+ * The rest of the URL, including userinfo, is left unchanged and is not logged.
+ * @param {string} url
+ * @param {number} [seconds]
+ * @returns {string}
+ */
+export function withMigrateConnectTimeout(url, seconds = MIGRATE_CONNECT_TIMEOUT_SECONDS) {
+  if (typeof url !== "string" || url === "") return url;
+  const match = url.match(CONNECT_TIMEOUT_PARAM);
+  if (match) {
+    const current = parseConnectTimeoutSeconds(match[1]);
+    if (current === 0 || (current !== null && current >= seconds)) return url;
+    return url.replace(/([?&]connect_timeout=)[^&]*/g, `$1${seconds}`);
+  }
+  const separator = url.endsWith("?") || url.endsWith("&") ? "" : url.includes("?") ? "&" : "?";
+  return `${url}${separator}connect_timeout=${seconds}`;
+}
+
+/**
+ * @param {string} url
+ * @param {number} fallbackSeconds
+ * @returns {string}
+ */
+function describeConnectTimeout(url, fallbackSeconds) {
+  const match = url.match(CONNECT_TIMEOUT_PARAM);
+  const seconds = match ? parseConnectTimeoutSeconds(match[1]) : null;
+  if (seconds === 0) return "0 (no timeout)";
+  if (seconds === null) return `${fallbackSeconds}s`;
+  return `${seconds}s`;
+}
+
+/**
+ * P1001 is "can't reach database server". P1002 is the sibling timeout
+ * after the server is reached. Other Prisma errors (auth, schema, failed
+ * migrations) are not retried.
+ * @param {string} output
+ * @returns {boolean}
+ */
+export function isRetryableMigrateFailure(output) {
+  const text = String(output ?? "");
+  if (/\bP1001\b/.test(text) || /\bP1002\b/.test(text)) return true;
+  return text.includes("Can't reach database server");
+}
+
+/**
+ * @param {number} ms
+ */
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * @param {{
+ *   runCommand: (bin: string, args: string[], env: Record<string, string | undefined>, capture: boolean) => { status: number, output: string },
+ *   prismaBin: string,
+ *   env: Record<string, string | undefined>,
+ *   url: string,
+ *   sleep?: (ms: number) => void,
+ * }} options
+ * @returns {{ status: number, output: string }}
+ */
+export function runMigrateDeploy(options) {
+  const { runCommand, prismaBin, env, url, sleep = sleepMs } = options;
+  const migrateUrl = withMigrateConnectTimeout(url);
+  const migrateEnv = { ...env, DATABASE_URL: migrateUrl };
+  console.log(
+    `migrate deploy connect_timeout=${describeConnectTimeout(migrateUrl, MIGRATE_CONNECT_TIMEOUT_SECONDS)} (Prisma PostgreSQL default is ${PRISMA_DEFAULT_CONNECT_TIMEOUT_SECONDS}s).`
+  );
+
+  let last = { status: 1, output: "" };
+  for (let attempt = 1; attempt <= MIGRATE_MAX_ATTEMPTS; attempt++) {
+    console.log(`prisma migrate deploy attempt ${attempt}/${MIGRATE_MAX_ATTEMPTS}.`);
+    last = runCommand(prismaBin, ["migrate", "deploy"], migrateEnv, true);
+    if (last.status === 0) return last;
+    if (attempt === MIGRATE_MAX_ATTEMPTS || !isRetryableMigrateFailure(last.output)) return last;
+    console.log(
+      `Database unreachable during prisma migrate deploy. Retrying in ${MIGRATE_RETRY_BACKOFF_MS}ms.`
+    );
+    sleep(MIGRATE_RETRY_BACKOFF_MS);
+  }
+  return last;
 }
 
 function run(bin, args, env, capture) {
@@ -99,7 +216,12 @@ function main() {
     }
 
     const prismaBin = path.join(root, "node_modules", ".bin", "prisma");
-    const migrated = run(prismaBin, ["migrate", "deploy"], { ...env, DATABASE_URL: url }, true);
+    const migrated = runMigrateDeploy({
+      runCommand: run,
+      prismaBin,
+      env,
+      url,
+    });
     if (migrated.status !== 0) {
       console.error(
         "prisma migrate deploy failed. Stopping the build so Vercel keeps the previous deployment."
