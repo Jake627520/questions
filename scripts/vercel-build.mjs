@@ -11,10 +11,16 @@
  *
  * A failed migrate deploy exits non-zero. There is no `db push` fallback and
  * no `--accept-data-loss`. Vercel then keeps the previous deployment.
+ *
+ * On Linux, the migrate process loads scripts/migrate-ipv4-preload.c so DNS
+ * names resolve as IPv4 only. The database URL is not rewritten and TLS
+ * certificate verification is left as the URL already configured it. This does
+ * not change Vercel project settings. A numeric host skips the preload.
  */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createMigrateChildEnv } from "./migrate-ipv4.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -98,8 +104,29 @@ function main() {
       process.exit(1);
     }
 
+    const launch = createMigrateChildEnv(env, url);
+    if (!launch.ok) {
+      console.error("Refusing to run prisma migrate deploy: could not enable IPv4-only DNS resolution.");
+      console.error(launch.detail);
+      console.error(
+        "The database URL was not printed or rewritten. TLS verification was not disabled. This script does not run prisma db push."
+      );
+      process.exit(1);
+    }
+    if (launch.mode === "ipv4") {
+      console.log(
+        "migrate deploy DNS resolution for this process is IPv4 only. The database URL is unchanged, so TLS certificate verification still uses its hostname."
+      );
+    } else if (launch.mode === "numeric") {
+      console.log("migrate deploy host is a numeric address; name resolution is unchanged.");
+    } else if (launch.mode === "non-linux") {
+      console.log("migrate deploy IPv4 forcing applies on Linux only. Continuing with the original database URL.");
+    } else {
+      console.log("migrate deploy could not parse a database host; name resolution is unchanged.");
+    }
+
     const prismaBin = path.join(root, "node_modules", ".bin", "prisma");
-    const migrated = run(prismaBin, ["migrate", "deploy"], { ...env, DATABASE_URL: url }, true);
+    const migrated = run(prismaBin, ["migrate", "deploy"], launch.env, true);
     if (migrated.status !== 0) {
       console.error(
         "prisma migrate deploy failed. Stopping the build so Vercel keeps the previous deployment."
